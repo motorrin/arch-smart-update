@@ -372,13 +372,157 @@ launch_detached() {
     fi
 
     if [[ "$launched" == "false" ]]; then
-        if command -v setsid >/dev/null 2>&1; then
-            "${env_wrapper[@]}" setsid -f ${runner[@]+"${runner[@]}"} "$@" </dev/null >/dev/null 2>&1
-        else
-            "${env_wrapper[@]}" nohup ${runner[@]+"${runner[@]}"} "$@" </dev/null >/dev/null 2>&1 &
-            disown 2>/dev/null || true
+        (
+            if [[ -n "${ASU_STATE_LOCK_FD:-}" && "${ASU_STATE_LOCK_FD}" =~ ^[0-9]+$ ]]; then
+                { exec {ASU_STATE_LOCK_FD}>&-; } 2>/dev/null || true
+            fi
+            if [[ -n "${ASU_TTY_OUT:-}" && "${ASU_TTY_OUT}" =~ ^[0-9]+$ ]]; then
+                { exec {ASU_TTY_OUT}>&-; } 2>/dev/null || true
+            fi
+            if [[ -n "${ASU_TTY_ERR:-}" && "${ASU_TTY_ERR}" =~ ^[0-9]+$ ]]; then
+                { exec {ASU_TTY_ERR}>&-; } 2>/dev/null || true
+            fi
+            if command -v setsid >/dev/null 2>&1; then
+                "${env_wrapper[@]}" setsid -f ${runner[@]+"${runner[@]}"} "$@" </dev/null >/dev/null 2>&1
+            else
+                "${env_wrapper[@]}" nohup ${runner[@]+"${runner[@]}"} "$@" </dev/null >/dev/null 2>&1 &
+                disown 2>/dev/null || true
+            fi
+        )
+    fi
+}
+
+notify_supports_wait_timeout() {
+    local ns_help="${1:-}"
+    command -v timeout >/dev/null 2>&1 || return 1
+    command -v notify-send >/dev/null 2>&1 || return 1
+    if [[ -z "$ns_help" ]]; then
+        ns_help=$(LC_ALL=C notify-send --help 2>&1 || true)
+    fi
+    grep -qE -- '(^|[[:space:],])--wait([[:space:],=]|$)' <<< "$ns_help" || return 1
+    local ns_ver=""
+    ns_ver=$(LC_ALL=C notify-send -v 2>/dev/null || true)
+    if [[ "$ns_ver" =~ ^notify-send[[:space:]]+([0-9]{1,6})\.([0-9]{1,6}) ]]; then
+        local ns_maj=$(( 10#${BASH_REMATCH[1]} ))
+        local ns_min=$(( 10#${BASH_REMATCH[2]} ))
+        if (( ns_maj > 0 || (ns_maj == 0 && ns_min >= 8) )); then
+            return 0
         fi
     fi
+    return 1
+}
+
+get_news_boot_session_file() {
+    local session_dir="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
+    if [[ ! -d "$session_dir" || ! -w "$session_dir" ]]; then
+        session_dir="/tmp"
+    fi
+    printf '%s/asu_boot_session_%s.active\n' "$session_dir" "$EUID"
+}
+
+read_news_boot_session_ts() {
+    local boot_session_file="${1:-}"
+    local ts_var="${2:-}"
+    local ts_val=0
+    if [[ -n "$boot_session_file" && -f "$boot_session_file" && ! -L "$boot_session_file" && -O "$boot_session_file" ]]; then
+        local file_mtime=0 boot_ts=0 raw_ts=""
+        file_mtime=$(stat -c %Y "$boot_session_file" 2>/dev/null || echo 0)
+        boot_ts=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null || echo 0)
+        if [[ "$file_mtime" =~ ^[0-9]+$ && "$boot_ts" =~ ^[0-9]+$ ]] && (( file_mtime > 0 && boot_ts > 0 && file_mtime < boot_ts )); then
+            rm -f "$boot_session_file" 2>/dev/null || true
+        else
+            raw_ts=$(cat "$boot_session_file" 2>/dev/null || true)
+            if [[ "$raw_ts" =~ ^[0-9]{1,18}$ ]]; then
+                ts_val=$(( 10#$raw_ts ))
+            fi
+        fi
+    fi
+    if [[ -n "$ts_var" ]]; then
+        printf -v "$ts_var" '%s' "$ts_val"
+    else
+        printf '%s\n' "$ts_val"
+    fi
+}
+
+read_news_cache_state() {
+    local news_cache="${1:-}"
+    local ts_var="${2:-}"
+    local silenced_var="${3:-}"
+    local cache_ts=0 cache_silenced="false" cache_val="" raw_ts=""
+    if [[ -n "$news_cache" && -f "$news_cache" ]]; then
+        cache_val=$(cat "$news_cache" 2>/dev/null || true)
+        cache_val="${cache_val%$'\r'}"
+        raw_ts="${cache_val%%|*}"
+        if [[ "$raw_ts" =~ ^[0-9]{1,18}$ ]]; then
+            cache_ts=$(( 10#$raw_ts ))
+        fi
+        if [[ "$cache_val" == *"|silenced" ]]; then
+            cache_silenced="true"
+        fi
+    fi
+    [[ -n "$ts_var" ]] && printf -v "$ts_var" '%s' "$cache_ts"
+    [[ -n "$silenced_var" ]] && printf -v "$silenced_var" '%s' "$cache_silenced"
+}
+
+write_news_cache_atomic() {
+    local news_cache="${1:-}"
+    local payload="${2:-}"
+    local tmp_cache=""
+    [[ -z "$news_cache" ]] && return 1
+    if tmp_cache=$(mktemp "${news_cache}.XXXXXX" 2>/dev/null); then
+        chmod 600 "$tmp_cache" 2>/dev/null || true
+        if printf '%s\n' "$payload" > "$tmp_cache" && mv -fT "$tmp_cache" "$news_cache"; then
+            return 0
+        fi
+        rm -f "$tmp_cache" 2>/dev/null || true
+    fi
+    return 1
+}
+
+build_timed_notify_cmd() {
+    local -n _cmd_ref="$1"
+    local has_timeout="${2:-false}"
+    local preserve_status="${3:-false}"
+    local add_wait="${4:-false}"
+    local notif_icon="${5:-dialog-warning}"
+    if (( $# >= 5 )); then
+        shift 5
+    else
+        shift $#
+    fi
+    local safe_ctype="${LC_ALL:-${LC_CTYPE:-${LANG:-C.UTF-8}}}"
+    if [[ -z "$safe_ctype" || "${safe_ctype,,}" != *utf*8* ]]; then
+        safe_ctype="C.UTF-8"
+    fi
+    _cmd_ref=(env -u LC_ALL "LC_CTYPE=$safe_ctype" LC_MESSAGES=C LANGUAGE=C)
+    if [[ "$has_timeout" == "true" ]]; then
+        _cmd_ref+=(timeout)
+        [[ "$preserve_status" == "true" ]] && _cmd_ref+=(--preserve-status)
+        _cmd_ref+=(-k 2s -s INT 60s)
+    fi
+    _cmd_ref+=(notify-send -a "Arch Smart Update" -i "$notif_icon")
+    if [[ "$has_timeout" == "true" ]]; then
+        _cmd_ref+=(-u critical -t 65000)
+        [[ "$add_wait" == "true" ]] && _cmd_ref+=(-w)
+    else
+        _cmd_ref+=(-u normal -t 60000)
+    fi
+    if (( $# > 0 )); then
+        _cmd_ref+=("$@")
+    fi
+}
+
+send_timed_critical_notification() {
+    local notif_icon="${1:-dialog-error}"
+    local title="${2:-}"
+    local body="${3:-}"
+    local has_timeout="false"
+    local -a crit_cmd=()
+    if notify_supports_wait_timeout; then
+        has_timeout="true"
+    fi
+    build_timed_notify_cmd crit_cmd "$has_timeout" "true" "true" "$notif_icon" -- "$title" "$body"
+    launch_detached "${crit_cmd[@]}"
 }
 
 resolve_desktop_exec() {
@@ -414,38 +558,169 @@ handle_news_worker() {
     local notif_icon="${2:-dialog-warning}"
     local diff_hours="${3:-0}"
     local news_ts="${4:-0}"
+    local caller_mode="${5:-daemon}"
     local news_cache="$CONFIG_DIR/news.cache"
+    local boot_session_file=""
+    local nw_lock_file="${CONFIG_DIR}/.news_worker.lock"
+    local nw_fd=""
 
-    local notif_daemon desktop_env supports_actions=false use_single_action=false action="" action_clean=""
-    notif_daemon=$(dbus-send --session --print-reply --dest=org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.GetServerInformation 2>/dev/null | awk -F'"' '/string/ {print $2; exit}')
-    notif_daemon=${notif_daemon,,}
+    [[ "$news_ts" =~ ^[0-9]{1,18}$ ]] || news_ts=0
+    boot_session_file=$(get_news_boot_session_file)
+
+    if [[ "$caller_mode" != "--check" ]]; then
+        if touch "$nw_lock_file" 2>/dev/null && { exec {nw_fd}<>"$nw_lock_file"; } 2>/dev/null; then
+            if ! flock -n -x "$nw_fd" 2>/dev/null; then
+                { exec {nw_fd}>&-; } 2>/dev/null || true
+                return 0
+            fi
+        else
+            nw_fd=""
+        fi
+
+        local cur_cache_ts=0 cur_cache_silenced="false"
+        if [[ -f "$news_cache" ]]; then
+            if acquire_state_lock "s"; then
+                read_news_cache_state "$news_cache" cur_cache_ts cur_cache_silenced
+                release_state_lock
+            else
+                read_news_cache_state "$news_cache" cur_cache_ts cur_cache_silenced
+            fi
+            if (( cur_cache_ts > 10#$news_ts )) || { (( cur_cache_ts == 10#$news_ts )) && [[ "$cur_cache_silenced" == "true" ]]; }; then
+                if [[ -n "$nw_fd" && "$nw_fd" =~ ^[0-9]+$ ]]; then
+                    { exec {nw_fd}>&-; } 2>/dev/null || true
+                fi
+                return 0
+            fi
+        fi
+
+        local cur_boot_ts=0
+        read_news_boot_session_ts "$boot_session_file" cur_boot_ts
+        if (( cur_boot_ts > 0 && cur_boot_ts >= 10#$news_ts )); then
+            if [[ -n "$nw_fd" && "$nw_fd" =~ ^[0-9]+$ ]]; then
+                { exec {nw_fd}>&-; } 2>/dev/null || true
+            fi
+            return 0
+        fi
+    fi
+
+    write_boot_session() {
+        [[ "$news_ts" =~ ^[0-9]{1,18}$ ]] || return 1
+        [[ -L "$boot_session_file" ]] && return 1
+        [[ -e "$boot_session_file" && ( ! -f "$boot_session_file" || ! -O "$boot_session_file" ) ]] && return 1
+        local existing_boot_ts=0
+        read_news_boot_session_ts "$boot_session_file" existing_boot_ts
+        if (( existing_boot_ts > 10#$news_ts )); then
+            return 0
+        fi
+        local tmp_boot=""
+        tmp_boot=$(mktemp "${boot_session_file}.XXXXXX" 2>/dev/null) || return 1
+        chmod 600 "$tmp_boot" 2>/dev/null || true
+        if printf '%s\n' "$news_ts" > "$tmp_boot" && mv -fT "$tmp_boot" "$boot_session_file"; then
+            return 0
+        fi
+        rm -f "$tmp_boot" 2>/dev/null || true
+        return 1
+    }
+
+    silence_news_cache() {
+        [[ "$news_ts" =~ ^[0-9]{1,18}$ ]] || return 1
+        if ! acquire_state_lock "x"; then
+            return 1
+        fi
+        local cur_ts=0 cur_silenced="false"
+        read_news_cache_state "$news_cache" cur_ts cur_silenced
+        if (( cur_ts < 10#$news_ts )) || { (( cur_ts == 10#$news_ts )) && [[ "$cur_silenced" != "true" ]]; }; then
+            write_news_cache_atomic "$news_cache" "${news_ts}|silenced" || true
+        fi
+        release_state_lock
+    }
+
+    local notif_daemon="" desktop_env="" notif_caps="" ns_help="" supports_actions=false has_timeout=false use_single_action=false action="" action_clean=""
+    if command -v dbus-send >/dev/null 2>&1; then
+        notif_daemon=$(dbus-send --session --print-reply --reply-timeout=2000 --dest=org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.GetServerInformation 2>/dev/null | awk -F'"' '/string/ {print $2; exit}' || true)
+        notif_daemon=${notif_daemon,,}
+        notif_caps=$(dbus-send --session --print-reply --reply-timeout=2000 --dest=org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.GetCapabilities 2>/dev/null || true)
+    elif command -v gdbus >/dev/null 2>&1; then
+        notif_daemon=$(gdbus call --session --timeout=2 --dest=org.freedesktop.Notifications --object-path=/org/freedesktop/Notifications --method=org.freedesktop.Notifications.GetServerInformation 2>/dev/null | awk -F"'" '{print $2; exit}' || true)
+        notif_daemon=${notif_daemon,,}
+        notif_caps=$(gdbus call --session --timeout=2 --dest=org.freedesktop.Notifications --object-path=/org/freedesktop/Notifications --method=org.freedesktop.Notifications.GetCapabilities 2>/dev/null || true)
+    fi
     desktop_env="${XDG_CURRENT_DESKTOP:-}"
     desktop_env="${desktop_env,,}"
 
-    if notify-send --help 2>&1 | grep -q -- "--action"; then
-        supports_actions=true
+    ns_help=$(LC_ALL=C notify-send --help 2>&1 || true)
+    if notify_supports_wait_timeout "$ns_help"; then
+        has_timeout=true
+    fi
+    if [[ "$has_timeout" == "true" ]] && grep -qF -- "--action" <<< "$ns_help"; then
+        if [[ -n "$notif_caps" ]]; then
+            if grep -qE -- "[\"']actions[\"']" <<< "$notif_caps"; then
+                supports_actions=true
+            fi
+        else
+            supports_actions=true
+        fi
     fi
 
     if [[ "$notif_daemon" =~ (mako|dunst|lxqt|xfce|fnott|wired|swaync) ]] || [[ "$desktop_env" =~ (sway|i3|hyprland|niri|lxqt|xfce|wlroots) ]]; then
         use_single_action=true
     fi
 
+    local -a extra_args=()
     if [[ "$supports_actions" == "true" ]]; then
-        if [[ "$use_single_action" == "true" ]]; then
-            action=$(notify-send -t 0 -a "Arch Smart Update" -u critical -i "$notif_icon" --action="default=Read News" --action="silence=Silence" "Attention: Arch News detected!" "Published $diff_hours h. ago.\nCheck archlinux.org before updating." 2>/dev/null) || action=""
-        else
-            action=$(notify-send -t 0 -a "Arch Smart Update" -u critical -i "$notif_icon" --action="default=Read News" --action="read=Read News" --action="silence=Silence" "Attention: Arch News detected!" "Published $diff_hours h. ago.\nCheck archlinux.org before updating." 2>/dev/null) || action=""
+        extra_args+=(--action="default=Read News")
+        if [[ "$use_single_action" == "false" ]]; then
+            extra_args+=(--action="read=Read News")
         fi
-    else
-        notify-send -t 0 -a "Arch Smart Update" -u critical -i "$notif_icon" "Attention: Arch News detected!" "Published $diff_hours h. ago.\nCheck archlinux.org before updating." >/dev/null 2>&1 || true
+        extra_args+=(--action="silence=Silence")
+    fi
+    extra_args+=(-- "Attention: Arch News detected!" "Published $diff_hours h. ago.\nCheck archlinux.org before updating.")
+
+    local -a ns_cmd=()
+    build_timed_notify_cmd ns_cmd "$has_timeout" "false" "true" "$notif_icon" "${extra_args[@]}"
+
+    local ns_exit=0
+    local timed_out_internally=false
+    local ns_err_text=""
+
+    {
+        IFS= read -r -d '' action || true
+        IFS= read -r -d '' ns_err_text || true
+        IFS= read -r -d '' ns_exit || true
+    } < <(
+        {
+            local err_cap=""
+            local rc_cap=0
+            err_cap=$("${ns_cmd[@]}" 2>&1 1>&3 3>&-) || rc_cap=$?
+            printf '\0%s\0%s\0' "$err_cap" "$rc_cap" >&3
+        } 3>&1
+    )
+
+    [[ "$ns_exit" =~ ^[0-9]+$ ]] || ns_exit=1
+    if [[ "$ns_err_text" == *"Wait timeout expired"* ]]; then
+        timed_out_internally=true
     fi
 
-    action_clean=$(echo "$action" | tr -d ' \n\r')
+    action_clean=$(printf '%s' "$action" | tr -d ' \n\r')
+    local should_open_url=false
 
     if [[ "$action_clean" == "silence" || ( "$use_single_action" == "true" && "$action_clean" == "1" ) || ( "$use_single_action" == "false" && "$action_clean" == "2" ) ]]; then
-        echo "${news_ts}|silenced" > "$news_cache"
+        silence_news_cache || true
+        [[ "$caller_mode" != "--check" ]] && { write_boot_session || true; }
     elif [[ "$action_clean" == "read" || "$action_clean" == "default" || "$action_clean" == "0" || ( "$use_single_action" == "false" && "$action_clean" == "1" ) ]]; then
-        echo "${news_ts}|silenced" > "$news_cache"
+        silence_news_cache || true
+        [[ "$caller_mode" != "--check" ]] && { write_boot_session || true; }
+        should_open_url=true
+    elif [[ "$timed_out_internally" == "false" && "$caller_mode" != "--check" ]] && { (( ns_exit == 0 )) || [[ "$supports_actions" == "true" && "$ns_exit" == "1" && "$ns_err_text" == *"Actions are not supported"* && "$ns_err_text" != *"Failed to show notification"* ]]; }; then
+        write_boot_session || true
+    fi
+
+    if [[ -n "$nw_fd" && "$nw_fd" =~ ^[0-9]+$ ]]; then
+        { exec {nw_fd}>&-; } 2>/dev/null || true
+        nw_fd=""
+    fi
+
+    if [[ "$should_open_url" == "true" ]]; then
         open_url() {
             local url="$1"
             local desktop_id="" default_browser="" browser=""
@@ -2374,7 +2649,7 @@ if [[ "$DAEMON_MODE" == true && "${SETTINGS_VALIDATION_FAILED:-false}" == "true"
     if command -v notify-send >/dev/null 2>&1; then
         notif_icon="dialog-error"
         [[ -f "$ICON_PATH" ]] && notif_icon="$ICON_PATH"
-        launch_detached notify-send -a "Arch Smart Update" -u critical -i "$notif_icon" "Security Alert: Background Monitor Paused" "Unverified changes detected in settings.conf. Please run this script manually in a terminal to authorize them."
+        send_timed_critical_notification "$notif_icon" "Security Alert: Background Monitor Paused" "Unverified changes detected in settings.conf. Please run this script manually in a terminal to authorize them."
     fi
     exit 1
 fi
@@ -2769,6 +3044,7 @@ except Exception:
 }
 
 check_arch_news() {
+    local caller_mode="${1:-daemon}"
     log_step "Starting Arch News check (Python)..."
     echo -ne "${gray}Checking Arch News...${reset}"
 
@@ -2789,9 +3065,9 @@ try:
 except Exception:
     sys.exit(1)
 EOF
-    ) && [[ "$news_ts" =~ ^[0-9]+$ ]]; then
+    ) && [[ "$news_ts" =~ ^[0-9]{1,18}$ ]]; then
         now_time=$(date +%s)
-        diff_hours=$(( (now_time - news_ts) / 3600 ))
+        diff_hours=$(( (now_time - 10#$news_ts) / 3600 ))
         (( diff_hours < 0 )) && diff_hours=0
 
         if (( diff_hours < 336 )); then
@@ -2799,61 +3075,70 @@ EOF
             local OLD_NEWS_TS=0
             local NEWS_SILENCED=false
 
-            if [[ -f "$NEWS_CACHE" ]]; then
-                local cache_val
-                cache_val=$(cat "$NEWS_CACHE" 2>/dev/null)
-                OLD_NEWS_TS="${cache_val%%|*}"
-
-                if [[ ! "$OLD_NEWS_TS" =~ ^[0-9]+$ ]]; then
-                    OLD_NEWS_TS=0
-                fi
-
-                if [[ "$news_ts" == "$OLD_NEWS_TS" ]] && [[ "$cache_val" == *"|silenced" ]]; then
-                    NEWS_SILENCED=true
-                fi
-            fi
-
             if [[ "$DAEMON_MODE" == false ]]; then
+                if [[ -f "$NEWS_CACHE" ]]; then
+                    if acquire_state_lock "s"; then
+                        read_news_cache_state "$NEWS_CACHE" OLD_NEWS_TS NEWS_SILENCED
+                        release_state_lock
+                    else
+                        read_news_cache_state "$NEWS_CACHE" OLD_NEWS_TS NEWS_SILENCED
+                    fi
+                fi
+                if (( OLD_NEWS_TS != 10#$news_ts )); then
+                    NEWS_SILENCED=false
+                fi
+
                 if [[ "$NEWS_SILENCED" == "true" ]]; then
                     echo -e "\r\033[2K${green}Fresh Arch News detected ($diff_hours h ago), but already acknowledged/silenced.${reset}"
                 else
                     echo -e "\r\033[2K${red}${bold}Fresh Arch News detected ($diff_hours h ago)!${reset}"
                     echo -e "${red}Check https://archlinux.org/ before updating.${reset}"
                 fi
-            fi
-
-            if [[ "$DAEMON_MODE" == true ]]; then
-                local first_run_this_boot=false
-                
-                local session_dir="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
-                if [[ ! -d "$session_dir" || ! -w "$session_dir" ]]; then
-                    session_dir="/tmp"
+            else
+                local lock_type="x"
+                [[ "$caller_mode" == "--check" ]] && lock_type="s"
+                local locked=false
+                if acquire_state_lock "$lock_type"; then
+                    locked=true
                 fi
-                local BOOT_SESSION_FILE="${session_dir}/asu_boot_session_${EUID}.active"
 
-                if [[ ! -f "$BOOT_SESSION_FILE" ]]; then
+                read_news_cache_state "$NEWS_CACHE" OLD_NEWS_TS NEWS_SILENCED
+                if (( OLD_NEWS_TS != 10#$news_ts )); then
+                    NEWS_SILENCED=false
+                fi
+
+                echo -e "\r\033[2K${yellow}Fresh Arch News detected (${diff_hours}h ago).${reset}"
+
+                local first_run_this_boot=false
+                local BOOT_SESSION_FILE=""
+                BOOT_SESSION_FILE=$(get_news_boot_session_file)
+                local dismissed_ts=0
+                read_news_boot_session_ts "$BOOT_SESSION_FILE" dismissed_ts
+
+                if (( dismissed_ts == 0 || 10#$news_ts > dismissed_ts )); then
                     first_run_this_boot=true
                 fi
 
                 local should_notify=false
-                if (( news_ts != OLD_NEWS_TS )); then
+                if (( 10#$news_ts > OLD_NEWS_TS )); then
                     should_notify=true
-                elif [[ "$NEWS_SILENCED" == "false" ]] && [[ "$first_run_this_boot" == "true" ]]; then
+                elif (( 10#$news_ts == OLD_NEWS_TS )) && [[ "$NEWS_SILENCED" == "false" ]] && [[ "$first_run_this_boot" == "true" || "$caller_mode" == "--check" ]]; then
                     should_notify=true
                 fi
 
-                touch "$BOOT_SESSION_FILE" 2>/dev/null
-
-                if [[ "$should_notify" == "true" ]]; then
-                    echo "$news_ts" > "$NEWS_CACHE"
-                    if command -v notify-send >/dev/null 2>&1; then
-                        local notif_icon="dialog-warning"
-                        [[ -f "$ICON_PATH" ]] && notif_icon="$ICON_PATH"
-                        local target_script
-                        target_script="$(realpath "$(command -v "${BASH_SOURCE:-$0}" 2>/dev/null || echo "${BASH_SOURCE:-$0}")")"
-
-                        launch_detached "$target_script" --news-worker "$notif_icon" "$diff_hours" "$news_ts"
+                if [[ "$should_notify" == "true" ]] && command -v notify-send >/dev/null 2>&1; then
+                    if [[ "$locked" == "true" && "$caller_mode" != "--check" ]] && (( 10#$news_ts > OLD_NEWS_TS )); then
+                        write_news_cache_atomic "$NEWS_CACHE" "$news_ts" || true
                     fi
+                    [[ "$locked" == "true" ]] && release_state_lock
+                    local notif_icon="dialog-warning"
+                    [[ -f "$ICON_PATH" ]] && notif_icon="$ICON_PATH"
+                    local target_script
+                    target_script="$(realpath "$(command -v "${BASH_SOURCE:-$0}" 2>/dev/null || echo "${BASH_SOURCE:-$0}")")"
+
+                    launch_detached "$target_script" --news-worker "$notif_icon" "$diff_hours" "$news_ts" "$caller_mode"
+                else
+                    [[ "$locked" == "true" ]] && release_state_lock
                 fi
             fi
         else
@@ -3520,20 +3805,19 @@ handle_daemon_sync_fail() {
             if [[ -f "$count_file" ]]; then
                 count=$(cat "$count_file" 2>/dev/null || echo 0)
             fi
-            if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+            if [[ ! "$count" =~ ^[0-9]{1,9}$ ]]; then
                 count=0
             fi
-            count=$((count + 1))
+            count=$(( 10#$count + 1 ))
             echo "$count" > "$count_file"
+            release_state_lock
             if (( count > 0 && count % 3 == 0 )); then
                 if command -v notify-send >/dev/null 2>&1; then
                     local notif_icon="dialog-error"
                     [[ -f "$ICON_PATH" ]] && notif_icon="$ICON_PATH"
-                    launch_detached notify-send -a "Arch Smart Update" -u critical -i "$notif_icon" \
-                        "Connection Warning" "Failed to connect to mirrors 3 times consecutively."
+                    send_timed_critical_notification "$notif_icon" "Connection Warning" "Failed to connect to mirrors ${count} times consecutively."
                 fi
             fi
-            release_state_lock
         fi
     fi
 }
@@ -3660,7 +3944,7 @@ if [[ "$DAEMON_MODE" == true ]] && command -v gamemoded >/dev/null 2>&1; then
     fi
 fi
 
-check_arch_news
+check_arch_news "${1:-daemon}"
 
 MIRROR_LIST="/etc/pacman.d/mirrorlist"
 did_prompt_mirrors=false
