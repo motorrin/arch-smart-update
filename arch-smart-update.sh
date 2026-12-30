@@ -328,8 +328,25 @@ detect_display_session() {
     export DETECTED_DISPLAY="$effective_x11"
 }
 
+close_internal_fds() {
+    if [[ -n "${ASU_STATE_LOCK_FD:-}" && "${ASU_STATE_LOCK_FD}" =~ ^[0-9]+$ ]]; then
+        { exec {ASU_STATE_LOCK_FD}>&-; } 2>/dev/null || true
+    fi
+    if [[ -n "${ASU_TTY_OUT:-}" && "${ASU_TTY_OUT}" =~ ^[0-9]+$ ]]; then
+        { exec {ASU_TTY_OUT}>&-; } 2>/dev/null || true
+    fi
+    if [[ -n "${ASU_TTY_ERR:-}" && "${ASU_TTY_ERR}" =~ ^[0-9]+$ ]]; then
+        { exec {ASU_TTY_ERR}>&-; } 2>/dev/null || true
+    fi
+}
+
 launch_detached() {
-    detect_display_session
+    if command -v python3 >/dev/null 2>&1; then
+        detect_display_session
+    else
+        export DETECTED_WAYLAND="${WAYLAND_DISPLAY:-}"
+        export DETECTED_DISPLAY="${DISPLAY:-}"
+    fi
 
     local run_dir="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
     local dbus_addr="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$run_dir/bus}"
@@ -373,15 +390,7 @@ launch_detached() {
 
     if [[ "$launched" == "false" ]]; then
         (
-            if [[ -n "${ASU_STATE_LOCK_FD:-}" && "${ASU_STATE_LOCK_FD}" =~ ^[0-9]+$ ]]; then
-                { exec {ASU_STATE_LOCK_FD}>&-; } 2>/dev/null || true
-            fi
-            if [[ -n "${ASU_TTY_OUT:-}" && "${ASU_TTY_OUT}" =~ ^[0-9]+$ ]]; then
-                { exec {ASU_TTY_OUT}>&-; } 2>/dev/null || true
-            fi
-            if [[ -n "${ASU_TTY_ERR:-}" && "${ASU_TTY_ERR}" =~ ^[0-9]+$ ]]; then
-                { exec {ASU_TTY_ERR}>&-; } 2>/dev/null || true
-            fi
+            close_internal_fds
             if command -v setsid >/dev/null 2>&1; then
                 "${env_wrapper[@]}" setsid -f ${runner[@]+"${runner[@]}"} "$@" </dev/null >/dev/null 2>&1
             else
@@ -394,6 +403,7 @@ launch_detached() {
 
 notify_supports_wait_timeout() {
     local ns_help="${1:-}"
+    command -v grep >/dev/null 2>&1 || return 1
     command -v timeout >/dev/null 2>&1 || return 1
     command -v notify-send >/dev/null 2>&1 || return 1
     if [[ -z "$ns_help" ]]; then
@@ -499,6 +509,10 @@ build_timed_notify_cmd() {
         _cmd_ref+=(timeout)
         [[ "$preserve_status" == "true" ]] && _cmd_ref+=(--preserve-status)
         _cmd_ref+=(-k 2s -s INT 60s)
+    elif command -v timeout >/dev/null 2>&1; then
+        _cmd_ref+=(timeout)
+        [[ "$preserve_status" == "true" ]] && _cmd_ref+=(--preserve-status)
+        _cmd_ref+=(-k 2s 25s)
     fi
     _cmd_ref+=(notify-send -a "Arch Smart Update" -i "$notif_icon")
     if [[ "$has_timeout" == "true" ]]; then
@@ -791,13 +805,17 @@ handle_notify_worker() {
     local raw_timeout="${NOTIFICATION_TIMEOUT:-${5:-$DEFAULT_NOTIFICATION_TIMEOUT}}"
     parse_timeout_to_ms "$raw_timeout" notif_timeout "$DEFAULT_NOTIFICATION_TIMEOUT"
 
-    local notif_daemon desktop_env supports_actions=false use_single_action=false action="" action_clean=""
-    notif_daemon=$(dbus-send --session --print-reply --dest=org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.GetServerInformation 2>/dev/null | awk -F'"' '/string/ {print $2; exit}')
+    local notif_daemon="" desktop_env="" supports_actions=false use_single_action=false action="" action_clean=""
+    if command -v dbus-send >/dev/null 2>&1; then
+        notif_daemon=$(dbus-send --session --print-reply --reply-timeout=2000 --dest=org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.GetServerInformation 2>/dev/null | awk -F'"' '/string/ {print $2; exit}' || true)
+    elif command -v gdbus >/dev/null 2>&1; then
+        notif_daemon=$(gdbus call --session --timeout=2 --dest=org.freedesktop.Notifications --object-path=/org/freedesktop/Notifications --method=org.freedesktop.Notifications.GetServerInformation 2>/dev/null | awk -F"'" '{print $2; exit}' || true)
+    fi
     notif_daemon=${notif_daemon,,}
     desktop_env="${XDG_CURRENT_DESKTOP:-}"
     desktop_env="${desktop_env,,}"
 
-    if notify-send --help 2>&1 | grep -q -- "--action"; then
+    if grep -q -- "--action" < <(notify-send --help 2>&1); then
         supports_actions=true
     fi
 
@@ -839,30 +857,162 @@ handle_notify_worker() {
     elif [[ "$action_clean" == "update" || "$action_clean" == "default" || "$action_clean" == "0" || ( "$use_single_action" == "false" && "$action_clean" == "1" ) ]]; then
         sleep 0.15
 
-        spawn_term() {
-            export ASU_SPAWNED=true
-            exec "$@"
+        notify_launch_failed() {
+            local err_msg="${1:-}"
+            local err_icon="dialog-error"
+            [[ -f "$ICON_PATH" ]] && err_icon="$ICON_PATH"
+            command -v notify-send >/dev/null 2>&1 || return 0
+            send_timed_critical_notification "$err_icon" "Launch Failed" "$err_msg" || true
         }
 
+        local -a target_cmd=("$target_script")
+        if [[ ! -f "$target_script" ]]; then
+            notify_launch_failed "Script file not found: ${target_script:-unknown}"
+            return 1
+        elif [[ ! -r "$target_script" ]]; then
+            notify_launch_failed "Script is not readable: $target_script"
+            return 1
+        elif [[ ! -x "$target_script" ]]; then
+            target_cmd=(/bin/bash "$target_script")
+        fi
+
+        local -a scope_prefix=() probe_cmd=()
+        local probe_rc=0 probe_err="" probe_err_lc=""
+        if [[ -d /run/systemd/system ]] && command -v systemd-run >/dev/null 2>&1; then
+            if command -v timeout >/dev/null 2>&1; then
+                probe_cmd=(timeout -k 1s 3s)
+            fi
+            probe_err=$(LC_ALL=C "${probe_cmd[@]+"${probe_cmd[@]}"}" systemd-run --user --scope --quiet --collect --expand-environment=no -- true 2>&1 >/dev/null) || probe_rc=$?
+            probe_err_lc="${probe_err,,}"
+            if (( probe_rc == 0 )); then
+                scope_prefix=(systemd-run --user --scope --quiet --collect --expand-environment=no --)
+            elif (( probe_rc != 124 && probe_rc != 137 )) && [[ "$probe_err_lc" == *"expand-environment"* || "$probe_err_lc" == *"unrecognized option"* || "$probe_err_lc" == *"unknown option"* ]]; then
+                if "${probe_cmd[@]+"${probe_cmd[@]}"}" systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1; then
+                    scope_prefix=(systemd-run --user --scope --quiet --collect --)
+                fi
+            fi
+        fi
+
+        spawn_term() {
+            local use_scope=false scope_marker="" marker_dir="" term_pid="" term_rc=0 probe_step=0 proc_stat="" proc_state=""
+            if (( ${#scope_prefix[@]} > 0 )); then
+                marker_dir="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
+                if [[ ! -d "$marker_dir" || ! -w "$marker_dir" ]]; then
+                    marker_dir="/tmp"
+                fi
+                if scope_marker=$(mktemp "$marker_dir/asu_scope.XXXXXX" 2>/dev/null); then
+                    use_scope=true
+                fi
+            fi
+            (
+                local -a term_cmd=()
+                close_internal_fds
+                if [[ "$use_scope" == "true" ]]; then
+                    # shellcheck disable=SC2016
+                    term_cmd+=("${scope_prefix[@]}" /bin/bash -p -c '[ -e "$1" ] && printf ok > "$1" 2>/dev/null; shift; exec -- "$@"' _ "$scope_marker")
+                fi
+                if command -v setsid >/dev/null 2>&1; then
+                    term_cmd+=(setsid -w --)
+                fi
+                term_cmd+=(env ASU_SPAWNED=true "$@")
+                exec "${term_cmd[@]}" </dev/null >/dev/null 2>&1
+            ) &
+            term_pid=$!
+
+            for (( probe_step=0; probe_step<20; probe_step++ )); do
+                sleep 0.1
+                proc_stat=""
+                proc_state=""
+                if ! { IFS= read -r proc_stat <"/proc/$term_pid/stat"; } 2>/dev/null; then
+                    proc_stat=""
+                fi
+                if [[ -n "$proc_stat" ]]; then
+                    proc_stat="${proc_stat##*) }"
+                    proc_state="${proc_stat%% *}"
+                fi
+                if [[ "$proc_state" == "Z" || "$proc_state" == "X" || "$proc_state" == "x" ]] || ! kill -0 "$term_pid" 2>/dev/null; then
+                    term_rc=0
+                    wait "$term_pid" 2>/dev/null || term_rc=$?
+                    if [[ "$use_scope" == "true" && $term_rc -ne 0 && ! -s "$scope_marker" ]]; then
+                        rm -f "$scope_marker" 2>/dev/null || true
+                        scope_prefix=()
+                        spawn_term "$@"
+                        return $?
+                    fi
+                    [[ -n "$scope_marker" ]] && rm -f "$scope_marker" 2>/dev/null || true
+                    case "$term_rc" in
+                        0|129|130|143) return 0 ;;
+                        *) return 1 ;;
+                    esac
+                fi
+            done
+
+            [[ -n "$scope_marker" ]] && rm -f "$scope_marker" 2>/dev/null || true
+            disown "$term_pid" 2>/dev/null || true
+            return 0
+        }
+
+        local -A tried_cmds=()
+        try_term() {
+            local bin_path="" bin_dir="" key=""
+            bin_path=$(type -P -- "${1:-}" 2>/dev/null || true)
+            [[ -z "$bin_path" ]] && return 1
+            if [[ "$bin_path" == */* ]]; then
+                bin_dir="${bin_path%/*}"
+                bin_dir=$(realpath -m -- "${bin_dir:-/}" 2>/dev/null || printf '%s' "${bin_dir:-/}")
+                bin_path="${bin_dir%/}/${bin_path##*/}"
+            fi
+            printf -v key '%s\037' "$bin_path" "${@:2}"
+            [[ -n "${tried_cmds["$key"]:-}" ]] && return 1
+            tried_cmds["$key"]=1
+            spawn_term "$@"
+        }
+
+        local shell_cmd="" _q_arg="" _q_esc="" _sq="'" _sq_esc="'\\''"
+        for _q_arg in "${target_cmd[@]}"; do
+            _q_esc="${_q_arg//"$_sq"/"$_sq_esc"}"
+            [[ -n "$shell_cmd" ]] && shell_cmd+=" "
+            shell_cmd+="'${_q_esc}'"
+        done
+
         if [[ -n "${TERMINAL:-}" ]]; then
+            local -a term_custom=()
+            local custom_bin=""
             read -ra term_custom <<< "$TERMINAL"
-            if command -v "${term_custom[0]}" >/dev/null 2>&1; then
+            if (( ${#term_custom[@]} > 0 )) && type -P -- "${term_custom[0]}" >/dev/null 2>&1; then
+                custom_bin="${term_custom[0]##*/}"
                 if (( ${#term_custom[@]} > 1 )); then
-                    spawn_term "${term_custom[@]}" "$target_script"
-                elif [[ "${term_custom[0]}" =~ ^(kitty|gnome-terminal)$ ]]; then
-                    spawn_term "${term_custom[0]}" -- "$target_script"
-                elif [[ "${term_custom[0]}" == "foot" ]]; then
-                    spawn_term "${term_custom[0]}" "$target_script"
-                elif [[ "${term_custom[0]}" == "wezterm" ]]; then
-                    spawn_term "${term_custom[0]}" start -- "$target_script"
+                    try_term "${term_custom[@]}" "${target_cmd[@]}" && return 0
                 else
-                    spawn_term "${term_custom[0]}" -e "$target_script"
+                    case "$custom_bin" in
+                        kitty|gnome-terminal)
+                            try_term "${term_custom[0]}" -- "${target_cmd[@]}" && return 0
+                            ;;
+                        foot|xdg-terminal-exec)
+                            try_term "${term_custom[0]}" "${target_cmd[@]}" && return 0
+                            ;;
+                        wezterm)
+                            try_term "${term_custom[0]}" start -- "${target_cmd[@]}" && return 0
+                            ;;
+                        xfce4-terminal)
+                            try_term "${term_custom[0]}" --disable-server -x "${target_cmd[@]}" && return 0
+                            ;;
+                        terminator|mate-terminal)
+                            try_term "${term_custom[0]}" -x "${target_cmd[@]}" && return 0
+                            ;;
+                        tilix)
+                            try_term "${term_custom[0]}" -e "$shell_cmd" && return 0
+                            ;;
+                        *)
+                            try_term "${term_custom[0]}" -e "${target_cmd[@]}" && return 0
+                            ;;
+                    esac
                 fi
             fi
         fi
 
         if command -v xdg-terminal-exec >/dev/null 2>&1; then
-            spawn_term xdg-terminal-exec "$target_script"
+            try_term xdg-terminal-exec "${target_cmd[@]}" && return 0
         fi
 
         local term_candidates=(
@@ -882,19 +1032,29 @@ handle_notify_worker() {
             "xterm -e"
         )
 
+        local -a term_arr=()
+        local term_entry="" bin=""
         for term_entry in "${term_candidates[@]}"; do
             read -ra term_arr <<< "$term_entry"
-            local bin="${term_arr[0]}"
-            if command -v "$bin" >/dev/null 2>&1; then
-                spawn_term "${term_arr[@]}" "$target_script"
+            bin="${term_arr[0]}"
+            if command -v -- "$bin" >/dev/null 2>&1; then
+                if [[ "$bin" == "tilix" ]]; then
+                    try_term "${term_arr[@]}" "$shell_cmd" && return 0
+                else
+                    try_term "${term_arr[@]}" "${target_cmd[@]}" && return 0
+                fi
             fi
         done
+        notify_launch_failed "No working terminal emulator could be launched."
+        return 1
     fi
+
+    return 0
 }
 
 if ! $DAEMON_MODE && [ -d "$CONFIG_DIR" ]; then
     dir_owner=$(stat -Lc '%u' "$CONFIG_DIR" 2>/dev/null || echo "")
-    if [[ "$dir_owner" == "0" ]] || find "$CONFIG_DIR" -user root -print -quit 2>/dev/null | grep -q .; then
+    if [[ "$dir_owner" == "0" ]] || grep -q . < <(find "$CONFIG_DIR" -user root -print -quit 2>/dev/null); then
         echo -e "${yellow}Detected files owned by root in config directory.${reset}"
         echo -ne "${white}Fix ownership of config directory using sudo chown? [y/N]: ${reset}"
         read -r chown_ans </dev/tty 2>/dev/null || read -r chown_ans 2>/dev/null || chown_ans="n"
@@ -977,6 +1137,11 @@ log_step() {
 
 for cmd in python3 tar awk stat curl zstd sha256sum grep sed vercmp tac; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
+        if [[ "${1:-}" == "--notify-worker" ]] && command -v notify-send >/dev/null 2>&1; then
+            dep_icon="dialog-error"
+            [[ -f "$ICON_PATH" ]] && dep_icon="$ICON_PATH"
+            send_timed_critical_notification "$dep_icon" "Launch Failed" "Required dependency '$cmd' is not installed." || true
+        fi
         echo -e "${red}Error: Required command '$cmd' is not installed.${reset}"
         exit 1
     fi
@@ -1063,7 +1228,7 @@ update_from_github() {
         fi
 
         if [[ "$filename" == "settings.default.conf" ]]; then
-            if awk '/^[[:space:]]*CUSTOM_CMDS[[:space:]]*(\+)?[[:space:]]*=[[:space:]]*\(/ { in_block=1; sub(/^.*=[[:space:]]*\(/, ""); if ($0 ~ /\)/) { sub(/\).*$/, ""); sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } in_block=0; } else { sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } } next; } in_block && /^[[:space:]]*\)/ { in_block=0; next; } in_block && /^[[:space:]]*[^#[:space:]]/ { print "DANGER"; exit; }' "$tmp_file" | grep -q "DANGER"; then
+            if grep -q "DANGER" < <(awk '/^[[:space:]]*CUSTOM_CMDS[[:space:]]*(\+)?[[:space:]]*=[[:space:]]*\(/ { in_block=1; sub(/^.*=[[:space:]]*\(/, ""); if ($0 ~ /\)/) { sub(/\).*$/, ""); sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } in_block=0; } else { sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } } next; } in_block && /^[[:space:]]*\)/ { in_block=0; next; } in_block && /^[[:space:]]*[^#[:space:]]/ { print "DANGER"; exit; }' "$tmp_file"); then
                 rm -f "$tmp_file"
                 [[ ! -f "$file_path" ]] && echo -e "${red}Security Alert: Active custom commands detected in default settings. Download rejected!${reset}"
                 return 1
@@ -1150,7 +1315,7 @@ validate_user_conf() {
     fi
 
     if [[ "$label" == "settings.conf" && "$check_custom" == "true" ]]; then
-        if awk '/^[[:space:]]*CUSTOM_CMDS[[:space:]]*(\+)?[[:space:]]*=[[:space:]]*\(/ { in_block=1; sub(/^.*=[[:space:]]*\(/, ""); if ($0 ~ /\)/) { sub(/\).*$/, ""); sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } in_block=0; } else { sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } } next; } in_block && /^[[:space:]]*\)/ { in_block=0; next; } in_block && /^[[:space:]]*[^#[:space:]]/ { print "DANGER"; exit; }' "$file" | grep -q "DANGER"; then
+        if grep -q "DANGER" < <(awk '/^[[:space:]]*CUSTOM_CMDS[[:space:]]*(\+)?[[:space:]]*=[[:space:]]*\(/ { in_block=1; sub(/^.*=[[:space:]]*\(/, ""); if ($0 ~ /\)/) { sub(/\).*$/, ""); sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } in_block=0; } else { sub(/#.*$/, ""); if ($0 ~ /[^[:space:]]/) { print "DANGER"; exit; } } next; } in_block && /^[[:space:]]*\)/ { in_block=0; next; } in_block && /^[[:space:]]*[^#[:space:]]/ { print "DANGER"; exit; }' "$file"); then
             local conf_hash
             conf_hash=$(sha256sum "$file" | cut -d' ' -f1)
             local trust_file="$CONFIG_DIR/.trusted_hash"
@@ -2517,7 +2682,7 @@ EOF
 if [[ "${1:-}" == "--notify-worker" ]]; then
     trap - INT TERM
     handle_notify_worker "$@"
-    exit 0
+    exit $?
 fi
 
 if [[ "${1:-}" == "--news-worker" ]]; then
@@ -3938,7 +4103,7 @@ if [[ -f /var/lib/pacman/db.lck ]]; then
 fi
 
 if [[ "$DAEMON_MODE" == true ]] && command -v gamemoded >/dev/null 2>&1; then
-    if gamemoded -status 2>/dev/null | grep -qi "is active"; then
+    if grep -qi "is active" < <(gamemoded -status 2>/dev/null); then
         log_step "GameMode is active. Background check postponed."
         exit 0
     fi
@@ -4054,7 +4219,7 @@ while (( attempt <= MAX_RETRIES )); do
                 cp -a /var/lib/pacman/sync/. "$CHECK_DB/sync/" 2>/dev/null || true
                 chmod -R u+rw "$CHECK_DB/sync" 2>/dev/null || true
             fi
-            if ! find "$CHECK_DB/sync" -mindepth 1 -name "*.db" -print -quit 2>/dev/null | grep -q .; then
+            if ! grep -q . < <(find "$CHECK_DB/sync" -mindepth 1 -name "*.db" -print -quit 2>/dev/null); then
                 echo -e "${red}No usable local package databases found in /var/lib/pacman/sync.${reset}"
                 exit 1
             fi
@@ -4087,7 +4252,7 @@ if ! $DAEMON_MODE; then
     sudo chown -R "$(id -u):$(id -g)" "$CHECK_DB"
 fi
 
-if ! find "$CHECK_DB/sync" -mindepth 1 -name "*.db" -print -quit 2>/dev/null | grep -q .; then
+if ! grep -q . < <(find "$CHECK_DB/sync" -mindepth 1 -name "*.db" -print -quit 2>/dev/null); then
     if $DAEMON_MODE; then
         log_step "Error: No package databases found in sync directory."
         handle_daemon_sync_fail
@@ -4201,7 +4366,7 @@ if [[ -n "$ignored_updates" ]]; then
     sim_exit=$?
 
     if [[ $sim_exit -ne 0 ]]; then
-        if echo "$sim_out" | grep -qE "could not satisfy dependencies|conflicting dependencies|unresolvable package conflicts"; then
+        if grep -qE "could not satisfy dependencies|conflicting dependencies|unresolvable package conflicts" <<< "$sim_out"; then
             dependency_warnings=$(echo "$sim_out" | awk '/could not satisfy dependencies|conflicting dependencies|unresolvable package conflicts/{flag=1; next} flag {print $0}')
 
             if [[ -z "$dependency_warnings" ]]; then
@@ -4985,7 +5150,7 @@ if [[ "$answer" =~ ^[Yy]$ || -z "$answer" ]]; then
             core_exit=$?
 
             if [[ $core_exit -ne 0 && $core_exit -ne 130 && $core_exit -ne 143 && $core_exit -ne 2 ]]; then
-                if printf '%s\n' "$LAST_TASK_OUTPUT" | grep -iqE "$PGP_SIG_ERROR_REGEX"; then
+                if grep -iqE "$PGP_SIG_ERROR_REGEX" <<< "$LAST_TASK_OUTPUT"; then
                     if fix_pacman_keyrings; then
                         echo -e "${blue}${bold}Retrying offline update after keyring hotfix...${reset}\n"
                         execute_update_task "sudo pacman -Su"
@@ -5031,7 +5196,7 @@ if [[ "$answer" =~ ^[Yy]$ || -z "$answer" ]]; then
                 core_exit=$?
 
                 if [[ $core_exit -ne 0 && $core_exit -ne 130 && $core_exit -ne 143 && $core_exit -ne 2 ]]; then
-                    if printf '%s\n' "$LAST_TASK_OUTPUT" | grep -iqE "$PGP_SIG_ERROR_REGEX"; then
+                    if grep -iqE "$PGP_SIG_ERROR_REGEX" <<< "$LAST_TASK_OUTPUT"; then
                         if fix_pacman_keyrings; then
                             echo -e "${blue}${bold}Retrying $tool_name after keyring hotfix...${reset}\n"
                             execute_update_task "$tool_name"
@@ -5157,7 +5322,7 @@ if [[ "$answer" =~ ^[Yy]$ || -z "$answer" ]]; then
                 core_exit=$?
 
                 if [[ $core_exit -ne 0 && $core_exit -ne 130 && $core_exit -ne 143 && $core_exit -ne 2 ]]; then
-                    if printf '%s\n' "$LAST_TASK_OUTPUT" | grep -iqE "$PGP_SIG_ERROR_REGEX"; then
+                    if grep -iqE "$PGP_SIG_ERROR_REGEX" <<< "$LAST_TASK_OUTPUT"; then
                         if fix_pacman_keyrings; then
                             echo -e "${blue}${bold}Retrying $tool_name after keyring hotfix...${reset}\n"
                             execute_update_task "$tool_name"
@@ -5225,7 +5390,7 @@ if [[ "$answer" =~ ^[Yy]$ || -z "$answer" ]]; then
                 topgrade_exit=$?
 
                 if [[ $topgrade_exit -ne 0 && $topgrade_exit -ne 130 && $topgrade_exit -ne 143 && $topgrade_exit -ne 2 ]]; then
-                    if printf '%s\n' "$LAST_TASK_OUTPUT" | grep -iqE "$PGP_SIG_ERROR_REGEX"; then
+                    if grep -iqE "$PGP_SIG_ERROR_REGEX" <<< "$LAST_TASK_OUTPUT"; then
                         if fix_pacman_keyrings; then
                             echo -e "${blue}${bold}Retrying Topgrade after keyring hotfix...${reset}\n"
                             execute_update_task "topgrade"
@@ -5270,7 +5435,7 @@ if [[ "$answer" =~ ^[Yy]$ || -z "$answer" ]]; then
                 core_exit=$?
 
                 if [[ $core_exit -ne 0 && $core_exit -ne 130 && $core_exit -ne 143 && $core_exit -ne 2 ]]; then
-                    if printf '%s\n' "$LAST_TASK_OUTPUT" | grep -iqE "$PGP_SIG_ERROR_REGEX"; then
+                    if grep -iqE "$PGP_SIG_ERROR_REGEX" <<< "$LAST_TASK_OUTPUT"; then
                         if fix_pacman_keyrings; then
                             echo -e "${blue}${bold}Retrying system update after keyring hotfix...${reset}\n"
                             execute_update_task "$std_update_cmd"
